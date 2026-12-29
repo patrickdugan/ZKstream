@@ -22,7 +22,9 @@ interpreted on the coordinator side.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -32,6 +34,49 @@ from pathlib import Path
 from typing import Callable
 
 STATE_VERSION = 1
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_UNIT_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]")
+_UNSAFE_REMOTE_PATH_RE = re.compile(r"[\x00\r\n;|&$`<>\"'\\*?\[\]{}()]")
+
+
+def _validate_job_name(job: str) -> str:
+    """Ensure a job filename is a single safe basename with no traversal or option prefix."""
+    if (
+        not job
+        or job in (".", "..")
+        or job.startswith("-")
+        or "/" in job
+        or "\\" in job
+        or "\x00" in job
+        or "\n" in job
+        or "\r" in job
+        or Path(job).name != job
+    ):
+        raise ValueError(f"unsafe job filename: {job!r}")
+    return job
+
+
+def _validate_suffix(suffix: str, label: str) -> str:
+    if "/" in suffix or "\\" in suffix or ".." in suffix or "\x00" in suffix or "\n" in suffix or "\r" in suffix:
+        raise ValueError(f"unsafe {label}: {suffix!r}")
+    return suffix
+
+
+def _safe_unit_token(stem: str) -> str:
+    """Map an arbitrary filename stem to a shell- and systemd-safe unit token."""
+    cleaned = _SAFE_UNIT_CHAR_RE.sub("_", stem).strip("._-") or "job"
+    if cleaned != stem:
+        digest = hashlib.sha256(stem.encode("utf-8")).hexdigest()[:8]
+        return f"{cleaned[:48]}-{digest}"
+    return cleaned[:64]
+
+
+def _ensure_within(base: Path, target: Path) -> Path:
+    base_res = base.resolve()
+    target_res = target.resolve()
+    if target_res != base_res and base_res not in target_res.parents:
+        raise ValueError(f"path escapes {base_res}: {target}")
+    return target_res
 
 
 def log(msg: str) -> None:
@@ -42,6 +87,8 @@ def wsl_path(p: Path) -> str:
     """C:\\a\\b -> /mnt/c/a/b so a WSL worker can read coordinator files."""
     p = Path(p).resolve()
     drive = p.drive.rstrip(":").lower()
+    if not drive:
+        return p.as_posix()
     return f"/mnt/{drive}" + p.as_posix()[len(p.drive):]
 
 
@@ -63,13 +110,24 @@ class Worker:
         self.workdir = spec["workdir"]
         if self.kind not in ("local", "ssh", "wsl"):
             raise SystemExit(f"worker {self.name}: kind must be local, ssh or wsl")
+        if "\x00" in self.workdir or "\n" in self.workdir or "\r" in self.workdir:
+            raise ValueError(f"worker {self.name}: unsafe workdir")
+        if self.kind == "ssh":
+            host = self.spec.get("host", "")
+            if not host or host.startswith("-") or any(c.isspace() or c == "\x00" for c in host):
+                raise ValueError(f"worker {self.name}: unsafe ssh host {host!r}")
+        if self.kind == "wsl":
+            distro = self.spec.get("distro", "")
+            user = self.spec.get("user", "root")
+            if not distro or distro.startswith("-") or not user or user.startswith("-"):
+                raise ValueError(f"worker {self.name}: unsafe wsl distro/user")
 
     def _argv(self) -> list[str]:
         if self.kind == "ssh":
             argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
             if self.spec.get("key"):
                 argv += ["-o", "IdentitiesOnly=yes", "-i", str(Path(self.spec["key"]).expanduser())]
-            return argv + [self.spec["host"], "bash", "-s"]
+            return argv + ["--", self.spec["host"], "bash", "-s"]
         if self.kind == "wsl":
             return ["wsl.exe", "-d", self.spec["distro"], "-u", self.spec.get("user", "root"), "--", "bash", "-s"]
         return [self.spec.get("bash", shutil.which("bash") or "bash"), "-s"]
@@ -88,24 +146,31 @@ class Worker:
         argv = ["scp", "-q", "-o", "BatchMode=yes"]
         if self.spec.get("key"):
             argv += ["-o", "IdentitiesOnly=yes", "-i", str(Path(self.spec["key"]).expanduser())]
-        subprocess.run(argv + [src, dst], check=True, timeout=600)
+        subprocess.run(argv + ["--", src, dst], check=True, timeout=600)
+
+    def _validate_scp_remote(self, remote: str) -> str:
+        if _UNSAFE_REMOTE_PATH_RE.search(remote):
+            raise ValueError(f"unsafe remote path for scp: {remote!r}")
+        return remote
 
     def push(self, local: Path, remote: str) -> None:
+        local_resolved = Path(local).resolve()
         if self.kind == "ssh":
-            self._scp(str(local), f"{self.spec['host']}:{remote}")
+            self._scp(str(local_resolved), f"{self.spec['host']}:{self._validate_scp_remote(remote)}")
             return
-        src = wsl_path(local) if self.kind == "wsl" else str(local)
-        rc, out = self.run(f"cp {shlex.quote(src)} {shlex.quote(remote)}")
+        src = wsl_path(local_resolved) if self.kind == "wsl" else str(local_resolved)
+        rc, out = self.run(f"cp -- {shlex.quote(src)} {shlex.quote(remote)}")
         if rc != 0:
             raise RuntimeError(f"push to {self.name} failed: {out.strip()}")
 
     def pull(self, remote: str, local: Path) -> None:
-        local.parent.mkdir(parents=True, exist_ok=True)
+        local_resolved = Path(local).resolve()
+        local_resolved.parent.mkdir(parents=True, exist_ok=True)
         if self.kind == "ssh":
-            self._scp(f"{self.spec['host']}:{remote}", str(local))
+            self._scp(f"{self.spec['host']}:{self._validate_scp_remote(remote)}", str(local_resolved))
             return
-        dst = wsl_path(local) if self.kind == "wsl" else str(local)
-        rc, out = self.run(f"cp {shlex.quote(remote)} {shlex.quote(dst)}")
+        dst = wsl_path(local_resolved) if self.kind == "wsl" else str(local_resolved)
+        rc, out = self.run(f"cp -- {shlex.quote(remote)} {shlex.quote(dst)}")
         if rc != 0:
             raise RuntimeError(f"pull from {self.name} failed: {out.strip()}")
 
@@ -146,7 +211,9 @@ class Farm:
 
     # ---- helpers -------------------------------------------------------------
     def out_name(self, job: str) -> str:
-        return f"{Path(job).stem}{self.cfg['output_suffix']}"
+        _validate_job_name(job)
+        suffix = _validate_suffix(self.cfg["output_suffix"], "output_suffix")
+        return _validate_job_name(f"{Path(job).stem}{suffix}")
 
     def in_sink(self, job: str) -> bool:
         if not self.sink:
@@ -173,29 +240,48 @@ class Farm:
 
     # ---- job lifecycle -------------------------------------------------------
     def start(self, w: Worker, job: str) -> None:
+        _validate_job_name(job)
         if self.in_sink(job):
             self.state["jobs"][job].update(status="done", worker="sink", seconds=0)
             log(f"{w.name}: {job} already present at the sink; skipped")
             return
         wd = w.workdir
         inp, out = f"{wd}/{job}", f"{wd}/{self.out_name(job)}"
-        w.run(f"mkdir -p {shlex.quote(wd)}")
-        w.push(self.root / "inputs" / job, inp)
+        mkrc, mkout = w.run(f"mkdir -p -- {shlex.quote(wd)}")
+        if mkrc != 0:
+            raise RuntimeError(f"{w.name} failed to create workdir {wd}: {mkout.strip()}")
+        local_inp = _ensure_within(self.root / "inputs", self.root / "inputs" / job)
+        w.push(local_inp, inp)
         cmd = fill(w.spec["prove"], input=inp, output=out)
         rcfile, logfile = f"{inp}.rc", f"{inp}.log"
-        body = f"{cmd} > {shlex.quote(logfile)} 2>&1; echo $? > {shlex.quote(rcfile)}"
+        rctmp = f"{rcfile}.tmp"
+        body = (
+            f"{cmd} > {shlex.quote(logfile)} 2>&1; "
+            f"_zks_rc=$?; printf '%d\\n' \"$_zks_rc\" > {shlex.quote(rctmp)} && mv -f {shlex.quote(rctmp)} {shlex.quote(rcfile)}"
+        )
         stem = Path(job).stem
         if w.spec.get("launcher", "nohup") == "systemd-run":
             # WSL kills setsid/nohup children when wsl.exe returns; a transient
             # systemd unit lives independently of the calling session. Units left
             # from an earlier attempt of this job are stopped first.
-            unit = f"zks-{stem}-{self.state['jobs'][job]['attempts'] + 1}-{int(time.time())}"
-            env = "".join(f" --setenv={k}={shlex.quote(v)}" for k, v in w.spec.get("env", {"HOME": "/root"}).items())
-            launcher = (f"systemctl stop 'zks-{stem}-*' 2>/dev/null; rm -f {shlex.quote(rcfile)} {shlex.quote(out)}; "
-                        f"systemd-run --quiet --collect --unit={unit}{env} bash -c {shlex.quote(body)} && echo started")
+            unit_token = _safe_unit_token(stem)
+            unit = f"zks-{unit_token}-{self.state['jobs'][job]['attempts'] + 1}-{int(time.time())}"
+            env_parts = []
+            for k, v in w.spec.get("env", {"HOME": "/root"}).items():
+                if not _SAFE_ENV_KEY_RE.fullmatch(k):
+                    raise ValueError(f"worker {w.name}: invalid env key {k!r}")
+                env_parts.append(f" --setenv={shlex.quote(f'{k}={v}')}")
+            env = "".join(env_parts)
+            launcher = (
+                f"systemctl stop {shlex.quote(f'zks-{unit_token}-*')} 2>/dev/null; "
+                f"rm -f -- {shlex.quote(rcfile)} {shlex.quote(rctmp)} {shlex.quote(out)}; "
+                f"systemd-run --quiet --collect --unit={shlex.quote(unit)}{env} -- bash -c {shlex.quote(body)} && echo started"
+            )
         else:
-            launcher = (f"rm -f {shlex.quote(rcfile)} {shlex.quote(out)}; "
-                        f"setsid nohup bash -c {shlex.quote(body)} > /dev/null 2>&1 < /dev/null & echo started")
+            launcher = (
+                f"rm -f -- {shlex.quote(rcfile)} {shlex.quote(rctmp)} {shlex.quote(out)}; "
+                f"setsid nohup bash -c {shlex.quote(body)} > /dev/null 2>&1 < /dev/null & echo started"
+            )
         rc, msg = w.run(launcher)
         if rc != 0 or "started" not in msg:
             raise RuntimeError(f"{w.name} failed to start {job}: {msg.strip()}")
@@ -206,6 +292,7 @@ class Farm:
         log(f"{w.name}: started {job} (attempt {s['attempts']})")
 
     def poll(self, w: Worker, job: str) -> None:
+        _validate_job_name(job)
         wd = w.workdir
         inp, out = f"{wd}/{job}", f"{wd}/{self.out_name(job)}"
         rc, txt = w.run(f"cat {shlex.quote(inp + '.rc')} 2>/dev/null || echo running")
@@ -232,14 +319,17 @@ class Farm:
                 log(f"{w.name}: {job} proof did NOT verify: {vout.strip()[-300:]}")
                 s.update(status="failed", worker=None)
                 return
-        local = self.root / "outputs" / self.out_name(job)
+        local = _ensure_within(self.root / "outputs", self.root / "outputs" / self.out_name(job))
         w.pull(out, local)
         if self.sink:
             for extra in self.cfg.get("sink_extra_inputs", []):
-                src = self.root / "inputs" / f"{Path(job).stem}{extra}"
+                _validate_suffix(extra, "sink_extra_inputs")
+                extra_name = _validate_job_name(f"{Path(job).stem}{extra}")
+                src = _ensure_within(self.root / "inputs", self.root / "inputs" / extra_name)
                 if src.exists():
                     self.sink.push(src, f"{self.sink.workdir}/{src.name}")
-            self.sink.push(self.root / "inputs" / job, f"{self.sink.workdir}/{job}")
+            local_inp = _ensure_within(self.root / "inputs", self.root / "inputs" / job)
+            self.sink.push(local_inp, f"{self.sink.workdir}/{job}")
             self.sink.push(local, f"{self.sink.workdir}/{local.name}")
         s.update(status="done", seconds=round(time.time() - s.get("started", time.time()), 1))
         log(f"{w.name}: {job} done and verified in {s['seconds']} s")
