@@ -170,6 +170,63 @@ class FarmTests(unittest.TestCase):
         self.assertEqual(farm.wsl_path(Path("C:/Users/a b/x.bin")), "/mnt/c/Users/a b/x.bin")
         self.assertEqual(farm.fill("p {input}", input="a b;rm -rf /"), "p 'a b;rm -rf /'")
 
+    def test_systemd_run_quotes_metacharacters_and_rejects_bad_env_keys(self):
+        captured: list[str] = []
+
+        class RecordingWorker(FakeWorker):
+            def run(self, script: str, timeout: int = 120):
+                captured.append(script)
+                if "echo started" in script:
+                    return 0, "started"
+                return super().run(script, timeout)
+
+        f = make_farm(
+            self.tmp,
+            ["a';id;#.seg"],
+            [worker(launcher="systemd-run", env={"HOME": "/root", "SP1_PROVER": "cpu"})],
+        )
+        w = RecordingWorker(f.cfg["workers"][0])
+        f.workers["w1"] = w
+        w.polls = {"a';id;#.seg": [(0, "0")]}
+        f.scan()
+        f.start(w, "a';id;#.seg")
+        launch_script = next(s for s in captured if "systemd-run" in s)
+        self.assertNotIn("systemctl stop 'zks-a';id;#-*'", launch_script)
+        self.assertIn("-- bash -c ", launch_script)
+        self.assertIn("--setenv=HOME=/root", launch_script)
+        systemd_part = launch_script.split("systemd-run", 1)[1].split("bash -c", 1)[0]
+        self.assertNotIn(";id;", systemd_part)
+        self.assertNotIn("'", systemd_part.split("--unit=", 1)[1].split()[0])
+
+        # Invalid env key must be rejected before shell interpolation
+        bad_w = RecordingWorker(worker(name="w2", launcher="systemd-run", env={"BAD;KEY": "1"}))
+        f.workers["w2"] = bad_w
+        with self.assertRaises(ValueError):
+            f.start(bad_w, "a';id;#.seg")
+
+    def test_path_traversal_and_ssh_option_injection_rejected(self):
+        f = make_farm(self.tmp, ["001.seg"], [worker()])
+        w = FakeWorker.registry["w1"]
+        for bad_job in ("../evil.seg", "a/b.seg", "a\\b.seg", "-oProxyCommand=id.seg", ".."):
+            with self.assertRaises(ValueError):
+                f.start(w, bad_job)
+            with self.assertRaises(ValueError):
+                f.poll(w, bad_job)
+        with self.assertRaises(ValueError):
+            farm.Worker({"name": "badssh", "kind": "ssh", "workdir": "/tmp", "host": "-oProxyCommand=id"})
+        with self.assertRaises(ValueError):
+            farm.Worker({"name": "badwsl", "kind": "wsl", "workdir": "/tmp", "distro": "-u", "user": "root"})
+        good_ssh = farm.Worker({"name": "okssh", "kind": "ssh", "workdir": "/tmp", "host": "user@host"})
+        self.assertIn("--", good_ssh._argv())
+        with self.assertRaises(ValueError):
+            good_ssh._validate_scp_remote("/tmp/a;id.seg")
+
+    def test_capped_run_uses_double_dash_and_validates_limits(self):
+        script = (Path(__file__).resolve().parents[1] / "zkstream" / "capped-run.sh").read_text(encoding="utf-8")
+        self.assertIn('"${env_args[@]}" -- "$@"', script)
+        self.assertIn("compgen -e", script)
+        self.assertIn("mem_re=", script)
+
 
 if __name__ == "__main__":
     unittest.main()

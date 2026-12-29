@@ -6,6 +6,9 @@
 # spike (swap absorbs it cheaply) or a plateau (swap will thrash).
 set -u
 interval=${1:-15}; name=${2:-}
+if [[ ! "$interval" =~ ^[0-9]+(\.[0-9]+)?$ || "$interval" == "0" ]]; then
+  echo "invalid interval: $interval" >&2; exit 2
+fi
 seen=0
 while :; do
   read -r used avail < <(free -m | awk '/^Mem:/{print $3, $7}')
